@@ -115,3 +115,9 @@ ctest --test-dir build --output-on-failure
 - **Why on-chip spike detection is mandatory:** Even before considering power and thermal limits, raw 1,024-channel waveforms exceed BLE bandwidth by ~200x; binning 4-bit spike counts over 20 ms windows cuts bitrate by ~970x while preserving full firing-rate fidelity for motor decoding.
 - **Outlier-resistant noise estimation matters:** Updating a naive RMS estimator on raw spike peaks inflates the noise threshold and causes missed detections during bursts; gating variance updates with a refractory window keeps recall near 100%.
 - **Deterministic memory layout:** Avoiding dynamic allocation inside the sample loop makes execution predictable and directly portable to embedded MCUs.
+
+---
+
+## License & Disclaimer
+
+Licensed under the [MIT License](LICENSE). This project is an educational firmware and signal-processing simulation only and is **not** intended for clinical, diagnostic, or medical use.
