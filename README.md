@@ -1,0 +1,117 @@
+# Cyber-BCI: Implant-to-Cursor Neural Telemetry Simulator (C++20)
+
+A deterministic, zero-allocation **C++20** simulation of an intracortical Brain-Computer Interface (BCI) on-chip signal-processing and telemetry pipeline—modeled on the real engineering constraints of high-channel-count wireless implants like **Neuralink's N1**.
+
+> **Why this project exists:** An N1-class implant samples **1,024 electrodes at ~20 kHz (10-bit ADC)**—generating **204.8 Mbps** of raw neural data. Bluetooth Low Energy (BLE) only offers ~1–2 Mbps practical throughput, and transmitting raw waveforms would rapidly drain battery and heat cortical tissue. Real implantable BCIs solve this with **on-chip DSP, spike detection, and bit-packed compression** inside strict real-time latency and SRAM budgets.
+
+---
+
+## Architecture
+
+```text
+Raw Multi-Channel ADC Stream (20 kHz, 10-bit, up to 1,024 ch = 204.8 Mbps)
+        │
+        ▼
+┌────────────────────────────────────────────────────────────────────┐
+│  PHASE 1 — ON-CHIP FIRMWARE PIPELINE (C++20, Zero Heap Allocs)     │
+│   1. Cascaded 2nd-order IIR Biquad Bandpass (300 Hz – 6,000 Hz)    │
+│   2. Online Adaptive RMS Noise Floor + Negative-Threshold Detector │
+│   3. 20 ms Binned 4-Bit Saturating Spike Packing + CRC-16 Frame    │
+└──────────────────────────────────┬─────────────────────────────────┘
+                                   │  211.2 kbps (~970x compression)
+                                   │  [Phase 2: AEAD + Replay Protection]
+                                   ▼
+┌────────────────────────────────────────────────────────────────────┐
+│  PHASE 3 (Planned) — HOST NEURAL DECODER                           │
+│   Unpack spike frames -> Kalman / Ridge Velocity Decoder -> Cursor │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Key Engineering Highlights (Phase 1)
+
+- **Zero heap allocations in the real-time hot path:** `NeuralPipeline<NumChannels>` stores all filter states, noise estimators, and frame accumulators in fixed-capacity `std::array` containers (`85 KB` total RAM for 1,024 channels).
+- **Realistic extracellular signal chain:** Rejects slow local field potentials (<300 Hz) and high-frequency thermal noise (>6 kHz) via Transposed Direct Form II biquad filters, then detects negative-going action potentials using an outlier-resistant online RMS estimator with 1.5 ms refractory blanking.
+- **BLE-ready binary telemetry protocol:** Packs two 4-bit saturating spike counts `[0..15]` per byte per 20 ms bin (50 Hz decoding frames), framed with a little-endian header, monotonic sequence number (Phase 2 replay-protection hook), and CRC-16/CCITT-FALSE integrity check.
+- **Verified with unit tests & CI:** Self-contained unit test suite covering frequency response, refractory blanking, nibble packing, CRC bit-flip detection, and end-to-end spike recall, wired into GitHub Actions CI.
+
+---
+
+## Sample Benchmark Output
+
+Measured on Apple Silicon (clang++ `-O2`, single core, 1.0 s simulated @ 20 kHz):
+
+| Configuration | Firmware RAM | Raw 10-bit Bitrate | Compressed Telemetry | Compression | BLE (1 Mbps) Usage | Mean 20 ms Frame Latency |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **64-ch Prototype** | 5.35 KB | 12.80 Mbps | 19.20 kbps | **666.7x** | 1.92% | ~56 µs (358x real-time) |
+| **1,024-ch N1 Scale** | 85.04 KB | 204.80 Mbps | 211.20 kbps | **969.7x** | 21.12% | ~1.04 ms (19.3x real-time) |
+
+---
+
+## Quick Start
+
+### Build & Run with `make` (Zero External Dependencies)
+
+```bash
+make all
+make test
+make run
+```
+
+Or run targeted benchmarks:
+
+```bash
+./bin/cyber_bci_sim --ch64-only --duration 2.0
+./bin/cyber_bci_sim --n1-only --duration 1.0
+```
+
+### Build & Test with CMake
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+./build/cyber_bci_sim
+```
+
+---
+
+## Project Layout
+
+```text
+.
+├── CMakeLists.txt                       # C++20 CMake + CTest build
+├── Makefile                             # Zero-dependency local build
+├── .github/workflows/ci.yml             # Cross-platform CI (Linux + macOS)
+├── docs/
+│   └── ARCHITECTURE.md                  # DSP design, wire format, & Phase 2/3 specs
+├── include/cyber_bci/
+│   ├── config.hpp                       # Implant hardware & timing constants
+│   ├── biquad_filter.hpp                # Zero-alloc TDF-II biquad bandpass filter
+│   ├── spike_detector.hpp               # Adaptive RMS threshold + refractory detector
+│   ├── packet_encoder.hpp               # 4-bit bit-packed telemetry + CRC-16
+│   ├── neural_simulator.hpp             # Synthetic LFP + noise + biphasic spike generator
+│   └── pipeline.hpp                     # Fixed-capacity N-channel real-time pipeline
+├── src/
+│   └── main.cpp                         # CLI latency/compression benchmark & ASCII raster
+└── tests/
+    └── test_pipeline.cpp                # Unit & end-to-end verification suite
+```
+
+---
+
+## Roadmap
+
+- [x] **Phase 1 — On-Chip DSP & Compression (Current):** Zero-allocation 300–6000 Hz bandpass filter, adaptive spike detector, 4-bit packed binary telemetry + CRC-16, 64-ch & 1,024-ch benchmarks, unit tests, and CI.
+- [ ] **Phase 2 — Embedded Security Layer:** Add lightweight AEAD encryption (ChaCha20-Poly1305 or ASCON) using header `flags` bit 0 and monotonic `sequence_number` for replay defense, benchmark encryption overhead on the 20 ms budget, and write a STRIDE threat model aligned with FDA medical device cybersecurity guidance.
+- [ ] **Phase 3 — Neural Decoder Bridge:** Stream decrypted spike packets over a local socket to a Ridge / Kalman filter cursor decoder trained on public intracortical motor-cortex datasets (e.g., `MC_Maze` / DANDI Archive) with live 2D cursor visualization.
+- [ ] **Phase 4 — Bare-Metal Hardware Port:** Port the core DSP + packetizer headers onto an ESP32 / RP2040 / STM32 microcontroller using fixed-point arithmetic and shared filter coefficients.
+
+---
+
+## What I Learned
+
+- **Why on-chip spike detection is mandatory:** Even before considering power and thermal limits, raw 1,024-channel waveforms exceed BLE bandwidth by ~200x; binning 4-bit spike counts over 20 ms windows cuts bitrate by ~970x while preserving full firing-rate fidelity for motor decoding.
+- **Outlier-resistant noise estimation matters:** Updating a naive RMS estimator on raw spike peaks inflates the noise threshold and causes missed detections during bursts; gating variance updates with a refractory window keeps recall near 100%.
+- **Deterministic memory layout:** Avoiding dynamic allocation inside the sample loop makes execution predictable and directly portable to embedded MCUs.

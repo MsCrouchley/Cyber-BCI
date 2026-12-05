@@ -1,0 +1,15 @@
+# Build outputs
+build/
+bin/
+*.o
+*.d
+*.a
+*.so
+*.dylib
+*.out
+
+# IDE / OS
+.DS_Store
+.vscode/
+.idea/
+compile_commands.json
