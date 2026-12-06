@@ -43,7 +43,7 @@ Raw Multi-Channel ADC Stream (20 kHz, 10-bit, up to 1,024 ch = 204.8 Mbps)
 - **Zero heap allocations in the real-time hot path:** `NeuralPipeline<NumChannels>` stores all filter states, noise estimators, and frame accumulators in fixed-capacity `std::array` containers (`85 KB` total RAM for 1,024 channels).
 - **Realistic extracellular signal chain:** Rejects slow local field potentials (<300 Hz) and high-frequency thermal noise (>6 kHz) via Transposed Direct Form II biquad filters, then detects negative-going action potentials using an outlier-resistant online RMS estimator with 1.5 ms refractory blanking.
 - **BLE-ready binary telemetry protocol:** Packs two 4-bit saturating spike counts `[0..15]` per byte per 20 ms bin (50 Hz decoding frames), framed with a little-endian header, monotonic sequence number (Phase 2 replay-protection hook), and CRC-16/CCITT-FALSE integrity check.
-- **Grok-powered fault triage (host side):** `--inject-faults` simulates broken, noisy, and artifact-prone electrodes plus corrupted, dropped, and replayed radio packets; [`tools/grok_triage.py`](tools/grok_triage.py) has the xAI Grok API diagnose them from aggregate health metrics and scores the diagnosis against hidden ground truth. [Details below](#grok-telemetry-triage-host-side-diagnostics).
+- **Grok-powered fault triage (host side):** `--inject-faults` simulates broken, noisy, and artifact-prone electrodes plus corrupted, dropped, and replayed radio packets; [`tools/grok_triage.py`](tools/grok_triage.py) has the xAI Grok API diagnose them from aggregate health metrics and scores the diagnosis against hidden ground truth. On the first live run, Grok classified all 4 faulty channels correctly with no false alarms. [Details below](#grok-telemetry-triage-host-side-diagnostics).
 - **Verified with unit tests & CI:** C++ tests cover frequency response, refractory blanking, nibble packing, CRC bit-flip detection, end-to-end spike recall, replay rejection, fault fingerprints, and cross-platform fault determinism; offline Python tests cover the triage tool with the API mocked. GitHub Actions runs both on Linux and macOS.
 
 ---
@@ -93,7 +93,107 @@ make triage-dry-run
 
 On the link, 4 of 50 frames fail CRC and 2 replayed frames are rejected by the host's sequence check. The outlier screen flags exactly the faulty channels here (4 of 64) and on the 1,024-channel run (64 of 1,024), with no false positives.
 
-<!-- Paste the output of `make triage` from your first live run here as a sample report. -->
+**Live result** (`make triage` with `grok-4.7`, run on 2026-12-06):
+
+- **Diagnosis: 4/4 faulty channels classified correctly** (open_circuit 2/2, high_noise 1/1, artifact 1/1), with 0 misclassified, 0 missed, and 0 false alarms. Grok never saw the injected faults; the tool scored its answer afterwards.
+- **Link reasoning:** Grok reconciled the counters on its own (52 received = 46 accepted + 4 CRC failures + 2 replay rejections), attributed the missing frames to bit errors rather than tampering, and pointed out that the sequence check, not the CRC, stopped the replays, and that CRC-16 cannot stop a forged frame with a fresh sequence number.
+- **Cost:** one request, 3,096 prompt + 1,218 completion tokens.
+
+This is a single run. Model output can vary between runs, which is why the tool scores every run against ground truth.
+
+<details>
+<summary>Full live report</summary>
+
+```text
+Cyber-BCI Grok Triage: Standard Implant Prototype (64 ch, 1.00 s)
+=================================================================
+Status: DEGRADED    Model: grok-4.7    Flagged channels: 4/64
+
+Four of 64 channels were flagged and the link accepted 46 of 50 frames, so status is
+degraded. Channels 3 and 51 sit on the 2.0 uV clamp with zero spikes, channel 4 has a
+35.42 uV floor and a 1.1 Hz rate, and channel 47 combines 23.41 uV noise with a 366.3 Hz
+rate. Realtime headroom and BLE use remain nominal; CRC-16 alone cannot authenticate or
+encrypt the link.
+
+Electrode findings
+  [HIGH] open_circuit: ch 3, 51
+      Evidence: Channels 3 and 51 both report noise_rms_uv 2.0, equal to
+      noise_floor_clamp_uv, with noise_robust_z -10.4 against a median of 8.83 uV (MAD
+      0.28). Both have spike_rate_hz 0.0 (rate_robust_z -2.8) and saturated_bins 0, and
+      both were screened for noise_low and rate_low. That is the open-lead pattern:
+      input at or below amplifier noise, clamped, and no threshold crossings.
+      Action:   Exclude channels 3 and 51 from rate and noise summaries in this
+      simulator run until a connection check is recorded.
+  [HIGH] high_noise: ch 4
+      Evidence: Channel 4 noise_rms_uv is 35.42 (noise_robust_z 40.6) versus median 8.83
+      uV, while spike_rate_hz is 1.1 (rate_robust_z -2.7) with saturated_bins 0. Screen
+      reasons are noise_high and rate_low. A 4.5-sigma threshold tracking that elevated
+      RMS would suppress ordinary spikes, which fits a raised broadband floor rather
+      than extra transient crossings.
+      Action:   Hold channel 4 out of neural rate estimates and check the simulator
+      impedance and EMI model for this site.
+  [HIGH] artifact: ch 47
+      Evidence: Channel 47 combines noise_rms_uv 23.41 (noise_robust_z 22.3) with
+      spike_rate_hz 366.3 (rate_robust_z 42.1) versus a median rate of 22.8 Hz (p90
+      35.9). saturated_bins is 0, so 366.3 Hz is below the 15-count frame cap and the
+      1.5 ms refractory ceiling. The rate rose sharply despite an adaptive threshold,
+      which indicates non-neural transients rather than a high-impedance floor.
+      Action:   Mark channel 47 as artifact for this 1.0 s window and align its
+      crossings with simulated motion, stimulation, or crosstalk before further use.
+
+Link & security findings
+  [WARNING] Accidental frame corruption and loss
+      Evidence: Of 50 expected frames, 46 were accepted, crc_failures is 4, and
+      frames_missing is 4, so the CRC losses account for every missing frame.
+      sequence_gaps is 3, so at least one gap covers more than one frame, and
+      other_decode_errors is 0. On-chip detections were 1795 versus 1655 decoded from
+      accepted frames.
+      Security: CRC-16/CCITT-FALSE can detect these accidental bit errors, subject to
+      rare collisions, but it cannot authenticate the sender, provide confidentiality,
+      or detect an intentional edit that recomputes a valid CRC. Matching CRC-failure
+      and missing-frame counts fit corruption, not proof of tampering.
+      Action:   Log the rejected frames in the simulator and do not treat CRC passage as
+      proof a frame is genuine.
+  [WARNING] Duplicate or replayed sequence numbers
+      Evidence: packets_received is 52 against 50 expected frames, and replay_rejections
+      is 2, which accounts for the excess after 4 CRC failures (52 - 4 - 2 = 46
+      accepted). Those two packets were rejected because their sequence numbers were not
+      newer than the last accepted frame.
+      Security: The monotonic sequence check, not CRC, stopped these duplicates. CRC-
+      only protection cannot tell a benign retransmission from a replay, and it cannot
+      stop a forged frame that carries a fresh sequence number and a recomputed CRC.
+      Action:   Record the rejected sequence numbers and add authentication before
+      relying on this link outside the educational simulator.
+
+Real-time budget
+  Mean latency is 50.2 us, with p99 and max both 59.1 us, against a 20000 us deadline,
+  headroom 398.2x, and deadline_misses 0. The realtime path is nominal.
+Bandwidth
+  Telemetry is 19200 bps against 12800000 raw bps (compression 666.7x), using 1.92% of
+  the 1000000 bps BLE budget. Firmware reports 48-byte packets and 0 heap allocations in
+  the hot loop. Bandwidth is not limiting.
+
+Next steps
+  1. Drop channels 3 and 51 from aggregate neural metrics until an open-circuit check is
+  recorded in the simulator.
+  2. Review channel 4 as a high-noise site and channel 47 as an artifact source using
+  only this telemetry.
+  3. Reconcile the 4 CRC failures, 3 sequence gaps, and 140 undecoded spikes (1795 on-
+  chip versus 1655 accepted).
+  4. Investigate the 2 replay rejections as possible duplicates or replays, and do not
+  rely on CRC-16 for authentication or confidentiality.
+
+Ground-truth check (simulation only; hidden from Grok)
+  4/4 faulty channels classified correctly, 0 flagged with the wrong type, 0 missed, 0
+  false alarms.
+  By type: open_circuit 2/2, high_noise 1/1, artifact 1/1
+
+Tokens: prompt 3096, completion 1218
+
+Educational simulation only. Not for clinical or diagnostic use.
+```
+
+</details>
 
 | Option | Purpose |
 | --- | --- |
