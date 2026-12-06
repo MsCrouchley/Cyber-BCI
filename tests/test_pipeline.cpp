@@ -1,14 +1,20 @@
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <memory>
 #include <numbers>
+#include <optional>
 #include <span>
+#include <vector>
 
 #include "cyber_bci/biquad_filter.hpp"
 #include "cyber_bci/config.hpp"
+#include "cyber_bci/fault_injector.hpp"
+#include "cyber_bci/link_monitor.hpp"
 #include "cyber_bci/neural_simulator.hpp"
 #include "cyber_bci/packet_encoder.hpp"
 #include "cyber_bci/pipeline.hpp"
@@ -206,16 +212,198 @@ void test_end_to_end_pipeline() {
     CHECK((raw_bps / compressed_bps) > 400.0);
 }
 
+
+// Builds a valid 8-channel packet with the given sequence number.
+std::array<std::uint8_t, cyber_bci::telemetry_packet_size(8)> make_packet(std::uint32_t seq) {
+    std::array<std::uint8_t, 8> counts{1, 0, 2, 0, 0, 3, 0, 1};
+    cyber_bci::TelemetryHeader hdr{};
+    hdr.sequence_number = seq;
+    hdr.timestamp_us = seq * 20'000U;
+    std::array<std::uint8_t, cyber_bci::telemetry_packet_size(8)> buf{};
+    (void)cyber_bci::encode_telemetry_packet(hdr, counts, buf);
+    return buf;
+}
+
+void test_link_monitor_replay_and_gaps() {
+    using cyber_bci::LinkVerdict;
+    cyber_bci::LinkMonitor monitor;
+    cyber_bci::TelemetryHeader hdr{};
+    std::array<std::uint8_t, 8> counts{};
+
+    CHECK(monitor.on_packet(make_packet(0), hdr, counts) == LinkVerdict::kAccepted);
+    CHECK(monitor.on_packet(make_packet(1), hdr, counts) == LinkVerdict::kAccepted);
+    // Frames 2 and 3 never arrive -> one gap event, two missing frames.
+    CHECK(monitor.on_packet(make_packet(4), hdr, counts) == LinkVerdict::kAccepted);
+    // Late or replayed frames (older or equal sequence number) are rejected.
+    CHECK(monitor.on_packet(make_packet(3), hdr, counts) == LinkVerdict::kRejectedReplay);
+    CHECK(monitor.on_packet(make_packet(4), hdr, counts) == LinkVerdict::kRejectedReplay);
+    // A bit flip is caught by CRC before the sequence check runs.
+    auto corrupted = make_packet(5);
+    corrupted[cyber_bci::TelemetryHeader::kHeaderSize] ^= 0x10U;
+    CHECK(monitor.on_packet(corrupted, hdr, counts) == LinkVerdict::kRejectedIntegrity);
+    CHECK(monitor.on_packet(make_packet(5), hdr, counts) == LinkVerdict::kAccepted);
+    CHECK(hdr.sequence_number == 5);
+
+    const auto& st = monitor.stats();
+    CHECK(st.packets_received == 7);
+    CHECK(st.packets_accepted == 4);
+    CHECK(st.replay_rejections == 2);
+    CHECK(st.crc_failures == 1);
+    CHECK(st.other_decode_errors == 0);
+    CHECK(st.sequence_gaps == 1);
+    CHECK(st.frames_missing == 2);
+}
+
+void test_link_fault_corrupt_flips_one_bit() {
+    cyber_bci::LinkFaultInjector link(99);
+    for (int trial = 0; trial < 20; ++trial) {
+        const auto original = make_packet(static_cast<std::uint32_t>(trial));
+        auto tampered = original;
+        link.corrupt(tampered);
+        int flipped_bits = 0;
+        for (std::size_t i = 0; i < original.size(); ++i) {
+            flipped_bits += std::popcount(static_cast<unsigned>(original[i] ^ tampered[i]));
+        }
+        CHECK(flipped_bits == 1);
+        cyber_bci::TelemetryHeader hdr{};
+        std::array<std::uint8_t, 8> counts{};
+        CHECK(cyber_bci::decode_telemetry_packet(tampered, hdr, counts) !=
+              cyber_bci::DecodeError::kOk);
+    }
+}
+
+void test_fault_assignment_is_portable_and_deterministic() {
+    using cyber_bci::ElectrodeFault;
+    cyber_bci::ElectrodeFaultInjector<64> a;
+    cyber_bci::ElectrodeFaultInjector<64> b;
+    a.assign_demo_faults(1337);
+    b.assign_demo_faults(1337);
+
+    std::size_t open = 0;
+    std::size_t noisy = 0;
+    std::size_t artifact = 0;
+    for (std::size_t ch = 0; ch < 64; ++ch) {
+        CHECK(a.fault(ch) == b.fault(ch));
+        open += (a.fault(ch) == ElectrodeFault::kOpenCircuit) ? 1U : 0U;
+        noisy += (a.fault(ch) == ElectrodeFault::kHighNoise) ? 1U : 0U;
+        artifact += (a.fault(ch) == ElectrodeFault::kArtifact) ? 1U : 0U;
+    }
+    CHECK(open == 2);
+    CHECK(noisy == 1);
+    CHECK(artifact == 1);
+
+    // std::mt19937 output is fixed by the standard, so this exact layout must
+    // hold on libc++ (macOS) and libstdc++ (Linux) alike. CI runs both.
+    CHECK(a.fault(3) == ElectrodeFault::kOpenCircuit);
+    CHECK(a.fault(51) == ElectrodeFault::kOpenCircuit);
+    CHECK(a.fault(4) == ElectrodeFault::kHighNoise);
+    CHECK(a.fault(47) == ElectrodeFault::kArtifact);
+}
+
+struct FaultScenarioResult {
+    static constexpr std::size_t kChannels = 64;
+    std::array<float, kChannels> noise_rms_uv{};
+    std::array<std::uint64_t, kChannels> spikes{};
+    std::size_t decode_failures{0};
+};
+
+// Runs 1 s of signal through the pipeline with ch0 open-circuit, ch1 high-noise,
+// and ch2 artifact faults, and returns what the host would see per channel.
+//
+// This deliberately reuses the 64-channel template instantiations that
+// src/main.cpp also compiles, in a separate function from the assertions. A
+// 16-channel version with everything inlined into one test body crashed
+// GCC 15.2.0 on GitHub's ubuntu-26.04 runner (internal compiler error in the
+// RTL "expand" pass at -O3), though stock Ubuntu gcc-15 builds did not crash.
+// Re-check Linux CI before reshaping this.
+FaultScenarioResult run_fault_scenario() {
+    constexpr std::size_t kChannels = FaultScenarioResult::kChannels;
+    constexpr std::size_t kFrames = 50;
+    using cyber_bci::ElectrodeFault;
+
+    auto pipeline = std::make_unique<cyber_bci::NeuralPipeline<kChannels>>();
+    auto simulator = std::make_unique<cyber_bci::NeuralSignalSimulator<kChannels>>();
+    auto faults = std::make_unique<cyber_bci::ElectrodeFaultInjector<kChannels>>(5);
+    faults->set_fault(0, ElectrodeFault::kOpenCircuit);
+    faults->set_fault(1, ElectrodeFault::kHighNoise);
+    faults->set_fault(2, ElectrodeFault::kArtifact);
+
+    std::vector<std::array<float, kChannels>> frame(cyber_bci::ImplantConfig::kSamplesPerFrame);
+    std::array<std::uint8_t, cyber_bci::NeuralPipeline<kChannels>::kPacketSizeBytes> packet{};
+    std::array<std::uint8_t, kChannels> counts{};
+    FaultScenarioResult result;
+    std::uint64_t idx = 0;
+
+    for (std::size_t f = 0; f < kFrames; ++f) {
+        for (std::size_t s = 0; s < frame.size(); ++s) {
+            (void)simulator->next_sample(frame[s]);
+            faults->apply(frame[s], idx + s);
+        }
+        std::optional<std::size_t> emitted;
+        for (std::size_t s = 0; s < frame.size(); ++s) {
+            const auto ts = static_cast<std::uint32_t>((idx + s) * 50U);
+            auto res = pipeline->process_sample(frame[s], ts, packet);
+            if (res.has_value()) {
+                emitted = res;
+            }
+        }
+        idx += frame.size();
+
+        cyber_bci::TelemetryHeader hdr{};
+        if (!emitted.has_value() ||
+            cyber_bci::decode_telemetry_packet(packet, hdr, counts) != cyber_bci::DecodeError::kOk) {
+            ++result.decode_failures;
+            continue;
+        }
+        for (std::size_t ch = 0; ch < kChannels; ++ch) {
+            result.spikes[ch] += counts[ch];
+        }
+    }
+
+    for (std::size_t ch = 0; ch < kChannels; ++ch) {
+        result.noise_rms_uv[ch] = pipeline->channel_noise_rms_uv(ch);
+    }
+    return result;
+}
+
+void test_electrode_fault_signatures() {
+    // Each fault type should leave a distinct fingerprint in the two numbers the
+    // host can see per channel: on-chip noise estimate and decoded spike count.
+    const FaultScenarioResult r = run_fault_scenario();
+    CHECK(r.decode_failures == 0);
+
+    std::vector<float> healthy_noise(r.noise_rms_uv.begin() + 3, r.noise_rms_uv.end());
+    std::vector<std::uint64_t> healthy_spikes(r.spikes.begin() + 3, r.spikes.end());
+    std::sort(healthy_noise.begin(), healthy_noise.end());
+    std::sort(healthy_spikes.begin(), healthy_spikes.end());
+    const float median_noise = healthy_noise[healthy_noise.size() / 2];
+    const std::uint64_t median_spikes = healthy_spikes[healthy_spikes.size() / 2];
+    CHECK(median_spikes > 10);
+
+    // Open circuit: noise estimate pinned at the 2.0 uV clamp, no spikes.
+    CHECK(r.noise_rms_uv[0] < 2.5f);
+    CHECK(r.spikes[0] == 0);
+    // High noise: floor >2.5x healthy, so the adaptive threshold buries spikes.
+    CHECK(r.noise_rms_uv[1] > 2.5f * median_noise);
+    CHECK(r.spikes[1] * 4 < median_spikes);
+    // Artifact: far more threshold crossings than any biological channel.
+    CHECK(r.spikes[2] > 8 * median_spikes);
+}
+
 }  // namespace
 
 int main() {
-    std::cout << "Running Cyber-BCI Phase 1 unit tests...\n";
+    std::cout << "Running Cyber-BCI unit tests...\n";
 
     test_bandpass_frequency_response();
     test_spike_detector_threshold_and_refractory();
     test_packet_roundtrip_and_saturation();
     test_packet_crc_detects_corruption();
     test_end_to_end_pipeline();
+    test_link_monitor_replay_and_gaps();
+    test_link_fault_corrupt_flips_one_bit();
+    test_fault_assignment_is_portable_and_deterministic();
+    test_electrode_fault_signatures();
 
     if (g_failures == 0) {
         std::cout << "All unit tests PASSED.\n";

@@ -21,3 +21,11 @@ enable_testing()
 add_executable(cyber_bci_tests tests/test_pipeline.cpp)
 target_link_libraries(cyber_bci_tests PRIVATE cyber_bci_core)
 add_test(NAME cyber_bci_unit_tests COMMAND cyber_bci_tests)
+
+# Host-side Grok triage tool: offline unit tests (stdlib only, no API key needed)
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME grok_triage_tool_tests
+             COMMAND ${Python3_EXECUTABLE} -m unittest discover -s tools -p "test_*.py"
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+endif()
