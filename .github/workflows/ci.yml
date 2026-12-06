@@ -8,6 +8,9 @@ on:
 jobs:
   build-and-test:
     strategy:
+      # Report every platform even if one fails, so a Linux-only problem
+      # does not hide the macOS result (and vice versa).
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}

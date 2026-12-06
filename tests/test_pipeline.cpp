@@ -7,6 +7,7 @@
 #include <iostream>
 #include <memory>
 #include <numbers>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -299,10 +300,24 @@ void test_fault_assignment_is_portable_and_deterministic() {
     CHECK(a.fault(47) == ElectrodeFault::kArtifact);
 }
 
-void test_electrode_fault_signatures() {
-    // Each fault type should leave a distinct fingerprint in the two numbers the
-    // host can see per channel: on-chip noise estimate and decoded spike rate.
-    constexpr std::size_t kChannels = 16;
+struct FaultScenarioResult {
+    static constexpr std::size_t kChannels = 64;
+    std::array<float, kChannels> noise_rms_uv{};
+    std::array<std::uint64_t, kChannels> spikes{};
+    std::size_t decode_failures{0};
+};
+
+// Runs 1 s of signal through the pipeline with ch0 open-circuit, ch1 high-noise,
+// and ch2 artifact faults, and returns what the host would see per channel.
+//
+// This deliberately reuses the 64-channel template instantiations that
+// src/main.cpp also compiles, in a separate function from the assertions. A
+// 16-channel version with everything inlined into one test body crashed
+// GCC 15.2.0 on GitHub's ubuntu-26.04 runner (internal compiler error in the
+// RTL "expand" pass at -O3), though stock Ubuntu gcc-15 builds did not crash.
+// Re-check Linux CI before reshaping this.
+FaultScenarioResult run_fault_scenario() {
+    constexpr std::size_t kChannels = FaultScenarioResult::kChannels;
     constexpr std::size_t kFrames = 50;
     using cyber_bci::ElectrodeFault;
 
@@ -313,49 +328,66 @@ void test_electrode_fault_signatures() {
     faults->set_fault(1, ElectrodeFault::kHighNoise);
     faults->set_fault(2, ElectrodeFault::kArtifact);
 
-    std::array<float, kChannels> sample{};
+    std::vector<std::array<float, kChannels>> frame(cyber_bci::ImplantConfig::kSamplesPerFrame);
     std::array<std::uint8_t, cyber_bci::NeuralPipeline<kChannels>::kPacketSizeBytes> packet{};
     std::array<std::uint8_t, kChannels> counts{};
-    std::array<std::uint64_t, kChannels> totals{};
+    FaultScenarioResult result;
     std::uint64_t idx = 0;
 
     for (std::size_t f = 0; f < kFrames; ++f) {
-        for (std::size_t s = 0; s < cyber_bci::ImplantConfig::kSamplesPerFrame; ++s) {
-            (void)simulator->next_sample(sample);
-            faults->apply(sample, idx);
-            const auto ts = static_cast<std::uint32_t>(idx * 50U);
-            if (pipeline->process_sample(sample, ts, packet).has_value()) {
-                cyber_bci::TelemetryHeader hdr{};
-                CHECK(cyber_bci::decode_telemetry_packet(packet, hdr, counts) ==
-                      cyber_bci::DecodeError::kOk);
-                for (std::size_t ch = 0; ch < kChannels; ++ch) {
-                    totals[ch] += counts[ch];
-                }
+        for (std::size_t s = 0; s < frame.size(); ++s) {
+            (void)simulator->next_sample(frame[s]);
+            faults->apply(frame[s], idx + s);
+        }
+        std::optional<std::size_t> emitted;
+        for (std::size_t s = 0; s < frame.size(); ++s) {
+            const auto ts = static_cast<std::uint32_t>((idx + s) * 50U);
+            auto res = pipeline->process_sample(frame[s], ts, packet);
+            if (res.has_value()) {
+                emitted = res;
             }
-            ++idx;
+        }
+        idx += frame.size();
+
+        cyber_bci::TelemetryHeader hdr{};
+        if (!emitted.has_value() ||
+            cyber_bci::decode_telemetry_packet(packet, hdr, counts) != cyber_bci::DecodeError::kOk) {
+            ++result.decode_failures;
+            continue;
+        }
+        for (std::size_t ch = 0; ch < kChannels; ++ch) {
+            result.spikes[ch] += counts[ch];
         }
     }
 
-    std::vector<float> healthy_noise;
-    std::vector<std::uint64_t> healthy_rates;
-    for (std::size_t ch = 3; ch < kChannels; ++ch) {
-        healthy_noise.push_back(pipeline->channel_noise_rms_uv(ch));
-        healthy_rates.push_back(totals[ch]);
+    for (std::size_t ch = 0; ch < kChannels; ++ch) {
+        result.noise_rms_uv[ch] = pipeline->channel_noise_rms_uv(ch);
     }
+    return result;
+}
+
+void test_electrode_fault_signatures() {
+    // Each fault type should leave a distinct fingerprint in the two numbers the
+    // host can see per channel: on-chip noise estimate and decoded spike count.
+    const FaultScenarioResult r = run_fault_scenario();
+    CHECK(r.decode_failures == 0);
+
+    std::vector<float> healthy_noise(r.noise_rms_uv.begin() + 3, r.noise_rms_uv.end());
+    std::vector<std::uint64_t> healthy_spikes(r.spikes.begin() + 3, r.spikes.end());
     std::sort(healthy_noise.begin(), healthy_noise.end());
-    std::sort(healthy_rates.begin(), healthy_rates.end());
+    std::sort(healthy_spikes.begin(), healthy_spikes.end());
     const float median_noise = healthy_noise[healthy_noise.size() / 2];
-    const std::uint64_t median_spikes = healthy_rates[healthy_rates.size() / 2];
+    const std::uint64_t median_spikes = healthy_spikes[healthy_spikes.size() / 2];
     CHECK(median_spikes > 10);
 
     // Open circuit: noise estimate pinned at the 2.0 uV clamp, no spikes.
-    CHECK(pipeline->channel_noise_rms_uv(0) < 2.5f);
-    CHECK(totals[0] == 0);
+    CHECK(r.noise_rms_uv[0] < 2.5f);
+    CHECK(r.spikes[0] == 0);
     // High noise: floor >2.5x healthy, so the adaptive threshold buries spikes.
-    CHECK(pipeline->channel_noise_rms_uv(1) > 2.5f * median_noise);
-    CHECK(totals[1] * 4 < median_spikes);
+    CHECK(r.noise_rms_uv[1] > 2.5f * median_noise);
+    CHECK(r.spikes[1] * 4 < median_spikes);
     // Artifact: far more threshold crossings than any biological channel.
-    CHECK(totals[2] > 8 * median_spikes);
+    CHECK(r.spikes[2] > 8 * median_spikes);
 }
 
 }  // namespace
