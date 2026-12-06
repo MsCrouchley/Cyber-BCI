@@ -17,7 +17,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Configure CMake
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -25,8 +25,13 @@ jobs:
       - name: Build
         run: cmake --build build --parallel
 
-      - name: Run unit tests
-        run: ctest --test-dir build --output-on-failure
+      # CTest also registers the Python tests for local `ctest` runs; CI runs
+      # them in their own step below so each suite has a visible result.
+      - name: Run C++ unit tests
+        run: ctest --test-dir build --output-on-failure --exclude-regex grok_triage_tool_tests
+
+      - name: Run Grok triage tool tests (Python, API mocked)
+        run: python3 -m unittest discover -s tools -p 'test_*.py' -v
 
       - name: Smoke test simulator
         run: ./build/cyber_bci_sim --duration 0.5
