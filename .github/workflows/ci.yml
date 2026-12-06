@@ -27,3 +27,9 @@ jobs:
 
       - name: Smoke test simulator
         run: ./build/cyber_bci_sim --duration 0.5
+
+      - name: Validate JSON telemetry output
+        run: ./build/cyber_bci_sim --json --inject-faults --duration 0.5 | python3 -m json.tool > /dev/null
+
+      - name: Smoke test Grok triage pipeline (dry run, no API key)
+        run: ./build/cyber_bci_sim --ch64-only --json --inject-faults | python3 tools/grok_triage.py --dry-run > /dev/null

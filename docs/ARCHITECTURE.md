@@ -48,7 +48,7 @@ With a 1.5 ms refractory period, a single neuron channel can physically emit at 
 
 The Phase 1 wire header intentionally prepares for Phase 2 without breaking framing:
 - **Confidentiality & Integrity (AEAD):** Setting `flags |= 0x01` will authenticate the plaintext header as Associated Data (AAD) and encrypt the `payload` with **ChaCha20-Poly1305** or **ASCON-128** (replacing or augmenting the 2-byte CRC with a 16-byte authentication tag, adding only +5.6 kbps at 50 Hz).
-- **Replay Protection:** The host receiver tracks `last_valid_sequence_number` and rejects any packet with `sequence_number <= last_valid_sequence_number`.
+- **Replay Protection:** The host receiver rejects any packet whose `sequence_number` is not newer than the last accepted one. This check already runs on the host in `link_monitor.hpp` (see §5), but until Phase 2 authenticates the header an attacker can forge a valid CRC with a future sequence number, so today it only stops naive replays.
 - **Threat Model:** Phase 2 will add `docs/THREAT_MODEL.md` covering STRIDE analysis for wireless implant telemetry (eavesdropping on motor intent, packet injection/spoofing, denial-of-sleep battery drain, and firmware downgrade attacks) referencing FDA premarket cybersecurity guidance.
 
 ---
@@ -59,3 +59,63 @@ Because each 20 ms telemetry frame directly yields an $N$-dimensional binned fir
 - **Baseline:** Linear Wiener / Ridge regression mapping recent firing-rate history to 2D cursor velocity $(v_x, v_y)$.
 - **Classic Gold Standard:** Steady-state **Kalman Filter** smoothing kinematic cursor state from noisy neural observations.
 - **Validation Datasets:** Public intracortical motor-cortex recordings such as `MC_Maze` (Neural Latents Benchmark / DANDI Archive).
+
+---
+
+## 5. Host-Side Diagnostics: Fault Injection, Link Monitor & Grok Triage
+
+A chronic implant fails in the field in ways a benchmark never shows: electrodes break or scar over, the radio link drops and corrupts frames, and someone nearby may be recording and replaying traffic. This layer simulates those failures and diagnoses them on the host, **without adding anything to the firmware hot loop.**
+
+```text
+cyber_bci_sim --inject-faults --json
+┌────────────────────────────────────────────────────────┐
+│ NeuralSignalSimulator                                  │
+│   ├─► ElectrodeFaultInjector   test bench only         │
+│   ├─► NeuralPipeline           firmware: timed, pure   │
+│   ├─► LinkFaultInjector        corrupt / drop / replay │
+│   └─► LinkMonitor              host: CRC, replay, gaps │
+└────────────────────────────┬───────────────────────────┘
+                             │ JSON (cyber-bci.telemetry.v1)
+                             ▼
+tools/grok_triage.py
+┌────────────────────────────────────────────────────────┐
+│ 1. Strip ground_truth            blind evaluation      │
+│ 2. Median/MAD outlier screen     deterministic         │
+│ 3. Grok: likely cause, link risk, next steps           │
+│    (strict JSON-schema output)                         │
+│ 4. Score the diagnosis against ground truth            │
+└────────────────────────────────────────────────────────┘
+```
+
+### Fault model (`fault_injector.hpp`, test bench only)
+
+| Fault | Physical cause it models | Fingerprint the host sees |
+| --- | --- | --- |
+| `open_circuit` | Broken lead or delaminated electrode site | Noise estimate pinned at the 2.0 µV clamp, 0 Hz firing |
+| `high_noise` | Impedance rise or electromagnetic pickup (+45 µV RMS) | Noise floor ~3.5–4x the array median, firing collapses because the adaptive threshold rises with it |
+| `artifact` | Movement, stimulation, or crosstalk (400 Hz pulse train starting at 100 ms) | Firing rate ~16x the array median (~370 Hz), noise moderately elevated |
+| Link: corrupt | RF bit error (one bit flipped) | CRC failure, then a sequence gap |
+| Link: drop | Interference or out of range | Sequence gap with no CRC failure |
+| Link: replay | Eavesdropper re-sends an earlier captured frame | Replay rejection (stale sequence number) |
+
+The fault mix scales with array size (N/32 open-circuit, N/64 high-noise, N/64 artifact). Channels are chosen with a hand-written Fisher-Yates shuffle over raw `std::mt19937` output, because `std::shuffle` and the `<random>` distributions are implementation-defined. The same `--fault-seed` therefore produces the same scenario on macOS (libc++) and Linux (libstdc++), and a unit test checks this on both CI runners.
+
+### Link monitor (`link_monitor.hpp`, host side)
+
+Every arriving frame is decoded and CRC-checked, then its sequence number is compared with the next expected one: older or equal is rejected as a replay, and newer opens a gap that counts the missing frames. A CRC-failed frame also produces a gap, so the host cannot tell a drop from a corruption by gaps alone. It has to combine `frames_missing` with `crc_failures`, which is exactly the kind of reasoning the triage step is asked to do.
+
+### Why Grok sits where it does
+
+- **Firmware stays deterministic and offline.** No network or LLM code exists anywhere near `pipeline.hpp`. The triage tool reads JSON after the run.
+- **Code detects, the model diagnoses.** A median/MAD modified z-score (|z| > 3.5, or firing below 20% of the median, or any saturated bins) picks the suspicious channels. Grok receives those channels' numbers plus link, latency, and bandwidth metrics, and explains the likely physical cause of each anomaly, separates accidental corruption from possible adversarial activity, and recommends next steps.
+- **Structured output.** The request uses Chat Completions with `response_format: json_schema` (`strict: true`), so the answer is machine-checkable: every flagged channel must get exactly one label from a fixed set.
+- **Blind, scored evaluation.** The simulator's `ground_truth` block is removed before the request is built, then used afterwards to report how many faulty channels Grok classified correctly, misclassified, or missed, plus any false alarms.
+- **Data minimization.** Only aggregate device-health metrics leave the machine (about 7 KB for 64 channels, 24 KB for 1,024): no raw samples, spike trains, or per-frame data. Neural data is sensitive even in simulation, so the habit matters.
+
+### Known limitation found while building this
+
+The spike detector's 10 ms warmup estimates the initial noise floor **without outlier rejection**. When the artifact pulse train was present from t = 0, it inflated that first estimate to ~109 µV, the 3σ gate then let the pulses keep the estimate high, and the channel looked like a *high-noise* channel instead of a hyperactive one. Starting artifacts at 100 ms models realistic onset, but a hardened detector should use a robust warmup estimate (median absolute deviation over the warmup window) so a channel that is faulty at power-on is still classified correctly.
+
+### JSON telemetry format (`cyber-bci.telemetry.v1`)
+
+`cyber_bci_sim --json` prints one document with `implant_config` and a `runs` array. Each run has `firmware`, `realtime`, `bandwidth`, `link`, `spikes`, per-channel `channels` arrays (`noise_rms_uv`, `spike_rate_hz` from accepted frames, `saturated_bins`), and a simulation-only `ground_truth` object (`spikes_injected`, `fault_injection`). Per-channel noise is read from the detectors at the end of the run; on a real implant it would arrive in a low-rate housekeeping frame.

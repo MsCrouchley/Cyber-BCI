@@ -13,3 +13,7 @@ bin/
 .vscode/
 .idea/
 compile_commands.json
+
+# Python
+__pycache__/
+*.pyc
